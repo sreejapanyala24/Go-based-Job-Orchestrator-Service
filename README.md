@@ -82,6 +82,7 @@ GET /jobs/{id}
 
 ### Cancel Job
 
+
 DELETE /jobs/{id}
 
 - Cancels a pending or running job
