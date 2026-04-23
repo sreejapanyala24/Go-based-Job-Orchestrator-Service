@@ -1,0 +1,3 @@
+# Ignore compiled binary accidentally committed earlier
+taskflow-infra
+taskflow-infra/
