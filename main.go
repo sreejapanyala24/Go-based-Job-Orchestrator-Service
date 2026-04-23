@@ -12,12 +12,15 @@ import (
 
 func main() {
 	logger := log.New(os.Stdout, "", log.LstdFlags)
-	JobService := NewJobService(4, logger)
-	server := NewServer(JobService, logger)
+	jobService := NewJobService(4, logger)
+	server := NewServer(jobService, logger)
 
 	httpServer := &http.Server{
-		Addr:    ":8000",
-		Handler: server.mux,
+		Addr:         ":8000",
+		Handler:      server.mux,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	go func() {
@@ -33,15 +36,22 @@ func main() {
 	<-stop
 	logger.Println("Shutdown signal received")
 
-	JobService.Shutdown()
+	// FIX #3: Independent contexts for job service and HTTP server
+	// Job service gets 3 seconds to finish in-flight jobs
+	jobCtx, jobCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer jobCancel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	logger.Println("Stopping job service...")
+	jobService.Shutdown(jobCtx)
 
-	if err := httpServer.Shutdown(ctx); err != nil {
-		logger.Fatalf("HTTP shutdown error : %v", err)
+	// HTTP server gets 2 seconds to gracefully close connections
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer httpCancel()
+
+	logger.Println("Stopping HTTP server...")
+	if err := httpServer.Shutdown(httpCtx); err != nil {
+		logger.Printf("HTTP shutdown error: %v", err)
 	}
 
-	JobService.Wait()
 	logger.Println("Shutdown complete")
 }
