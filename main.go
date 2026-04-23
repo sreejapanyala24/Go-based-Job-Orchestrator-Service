@@ -12,8 +12,8 @@ import (
 
 func main() {
 	logger := log.New(os.Stdout, "", log.LstdFlags)
-	JobService := NewJobService(4, logger)
-	server := NewServer(JobService, logger)
+	jobService := NewJobService(4, logger)
+	server := NewServer(jobService, logger)
 
 	httpServer := &http.Server{
 		Addr:    ":8000",
@@ -33,15 +33,16 @@ func main() {
 	<-stop
 	logger.Println("Shutdown signal received")
 
-	JobService.Shutdown()
-
+	// single bounded timeout for both HTTP and job service
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+
+	// stop accepting jobs and wait (bounded) for workers
+	jobService.Shutdown(ctx)
 
 	if err := httpServer.Shutdown(ctx); err != nil {
 		logger.Fatalf("HTTP shutdown error : %v", err)
 	}
 
-	JobService.Wait()
 	logger.Println("Shutdown complete")
 }

@@ -36,20 +36,24 @@ func (s *Server) routes() {
 
 func (s *Server) logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.logger.Printf(" request %s %s", r.Method, r.URL.Path)
+		s.logger.Printf("request %s %s", r.Method, r.URL.Path)
 		next.ServeHTTP(w, r)
 	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("ok"))
+	if _, err := w.Write([]byte("ok")); err != nil {
+		s.logger.Printf("error writing health response: %v", err)
+	}
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	if s.svc.IsReady() {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ready"))
+		if _, err := w.Write([]byte("ready")); err != nil {
+			s.logger.Printf("error writing ready response: %v", err)
+		}
 		return
 	}
 	http.Error(w, "not ready", http.StatusServiceUnavailable)
@@ -63,15 +67,24 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return
 	}
-	if strings.TrimSpace(req.Type) == "" {
+	t := strings.TrimSpace(req.Type)
+	if t == "" {
 		http.Error(w, "type is required", http.StatusBadRequest)
 		return
 	}
+	if len(t) > 256 {
+		http.Error(w, "type too long", http.StatusBadRequest)
+		return
+	}
 
-	job, err := s.svc.SubmitJob(req.Type)
+	job, err := s.svc.SubmitJob(t)
 	if err != nil {
 		if err == ErrNotAccepting {
 			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		if err == ErrQueueFull {
+			http.Error(w, "queue full", http.StatusServiceUnavailable)
 			return
 		}
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -79,13 +92,14 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
-	_ = json.NewEncoder(w).Encode(job)
+	if err := json.NewEncoder(w).Encode(job); err != nil {
+		s.logger.Printf("error encoding submit job response: %v", err)
+	}
 }
 
 func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
-
 		s.handleSubmitJob(w, r)
 	case http.MethodGet:
 		s.handleListJobs(w, r)
@@ -97,7 +111,9 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	jobs := s.svc.ListJobs()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(jobs)
+	if err := json.NewEncoder(w).Encode(jobs); err != nil {
+		s.logger.Printf("error encoding list jobs response: %v", err)
+	}
 }
 
 func (s *Server) handleJobsByID(w http.ResponseWriter, r *http.Request) {
@@ -110,7 +126,7 @@ func (s *Server) handleJobsByID(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		s.handleGetJob(w, r, id)
-	case http.MethodPut:
+	case http.MethodDelete: // DELETE /jobs/{id}
 		s.handleCancelJob(w, r, id)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -128,7 +144,9 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(job)
+	if err := json.NewEncoder(w).Encode(job); err != nil {
+		s.logger.Printf("error encoding get job response: %v", err)
+	}
 }
 
 func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, id string) {

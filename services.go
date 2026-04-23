@@ -16,6 +16,10 @@ type Job struct {
 	Status    string    `json:"status"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+
+	// internal fields, not serialized
+	ctx    context.Context    `json:"-"`
+	cancel context.CancelFunc `json:"-"`
 }
 
 const (
@@ -29,18 +33,27 @@ const (
 var (
 	ErrJobNotFound      = errors.New("job not found")
 	ErrJobNotCancelable = errors.New("job not cancelable")
-	ErrNotAccepting     = errors.New("Service not accepting new jobs")
+	ErrNotAccepting     = errors.New("service not accepting new jobs")
+	ErrQueueFull        = errors.New("job queue is full")
 )
 
 type JobService struct {
-	mu           sync.RWMutex
-	jobs         map[string]*Job
-	queue        chan *Job
-	wg           sync.WaitGroup
-	accepting    bool
-	logger       *log.Logger
-	jobCtx       map[string]context.Context
-	jobCancelCtx map[string]context.CancelFunc
+	mu        sync.RWMutex
+	jobs      map[string]*Job
+	queue     chan *Job
+	wg        sync.WaitGroup
+	accepting bool
+	logger    *log.Logger
+
+	maxQueueDepth int
+	jobTimeout    time.Duration
+}
+
+var idCounter uint64
+
+func (s *JobService) nextID() string {
+	id := atomic.AddUint64(&idCounter, 1)
+	return fmt.Sprintf("job-%d", id)
 }
 
 func NewJobService(workerCount int, logger *log.Logger) *JobService {
@@ -48,12 +61,12 @@ func NewJobService(workerCount int, logger *log.Logger) *JobService {
 		workerCount = 4
 	}
 	s := &JobService{
-		jobs:         make(map[string]*Job),
-		queue:        make(chan *Job, 128),
-		accepting:    true,
-		logger:       logger,
-		jobCtx:       make(map[string]context.Context),
-		jobCancelCtx: make(map[string]context.CancelFunc),
+		jobs:          make(map[string]*Job),
+		queue:         make(chan *Job, 128),
+		accepting:     true,
+		logger:        logger,
+		maxQueueDepth: 128,
+		jobTimeout:    30 * time.Second,
 	}
 	for i := 0; i < workerCount; i++ {
 		go s.worker(i)
@@ -66,62 +79,69 @@ func (s *JobService) IsReady() bool {
 	defer s.mu.RUnlock()
 	return s.accepting
 }
-func (s *JobService) Wait() {
-	s.wg.Wait()
-}
-
-var idCounter uint64
-
-func (s *JobService) nextID() string {
-	id := atomic.AddUint64(&idCounter, 1)
-	return fmt.Sprintf("job-%d", id)
-}
 
 func (s *JobService) SubmitJob(jobType string) (*Job, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if !s.accepting {
+		s.mu.Unlock()
 		return nil, ErrNotAccepting
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 
 	now := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), s.jobTimeout)
+
 	job := &Job{
 		ID:        s.nextID(),
 		Type:      jobType,
 		Status:    StatusPending,
 		CreatedAt: now,
 		UpdatedAt: now,
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 	s.jobs[job.ID] = job
-	s.jobCtx[job.ID] = ctx
-	s.jobCancelCtx[job.ID] = cancel
 	s.wg.Add(1)
-	s.queue <- job
-	s.logger.Printf("job %s created", job.ID)
-	return job, nil
+
+	// copy to return to caller (avoid sharing internal pointer)
+	cp := *job
+	s.mu.Unlock()
+
+	// backpressure: non-blocking enqueue
+	select {
+	case s.queue <- job:
+		s.logger.Printf("job %s created", job.ID)
+		return &cp, nil
+	default:
+		// queue full → cleanup and fail
+		s.mu.Lock()
+		delete(s.jobs, job.ID)
+		s.mu.Unlock()
+		cancel()
+		s.wg.Done()
+		return nil, ErrQueueFull
+	}
 }
 
 func (s *JobService) GetJob(id string) (*Job, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	job, ok := s.jobs[id]
 	if !ok {
+		s.mu.RUnlock()
 		return nil, ErrJobNotFound
 	}
 	cp := *job
+	s.mu.RUnlock()
 	return &cp, nil
 }
 
 func (s *JobService) ListJobs() []*Job {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	out := make([]*Job, 0, len(s.jobs))
 	for _, job := range s.jobs {
 		cp := *job
 		out = append(out, &cp)
 	}
+	s.mu.RUnlock()
 	return out
 }
 
@@ -136,21 +156,17 @@ func (s *JobService) CancelJob(id string) error {
 	if job.Status == StatusCompleted || job.Status == StatusFailed || job.Status == StatusCancelled {
 		return ErrJobNotCancelable
 	}
+
 	job.Status = StatusCancelled
 	job.UpdatedAt = time.Now()
-	if cancel, ok := s.jobCancelCtx[id]; ok {
-		cancel()
-		delete(s.jobCancelCtx, id)
-		delete(s.jobCtx, id)
+	if job.cancel != nil {
+		job.cancel()
 	}
+	job.cancel = nil
+	job.ctx = nil
+
 	s.logger.Printf("job %s cancelled", id)
 	return nil
-}
-
-func (s *JobService) getJobContext(id string) context.Context {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.jobCtx[id]
 }
 
 func (s *JobService) updateJobStatus(id string, status string) {
@@ -159,6 +175,13 @@ func (s *JobService) updateJobStatus(id string, status string) {
 	if job, ok := s.jobs[id]; ok {
 		job.Status = status
 		job.UpdatedAt = time.Now()
+		if status == StatusCompleted || status == StatusFailed || status == StatusCancelled {
+			if job.cancel != nil {
+				job.cancel()
+			}
+			job.cancel = nil
+			job.ctx = nil
+		}
 	}
 }
 
@@ -170,36 +193,43 @@ func (s *JobService) worker(idx int) {
 
 func (s *JobService) runJob(job *Job) {
 	defer s.wg.Done()
-	ctx := s.getJobContext(job.ID)
+
+	s.mu.RLock()
+	ctx := job.ctx
+	s.mu.RUnlock()
+
 	if ctx == nil {
 		s.updateJobStatus(job.ID, StatusFailed)
 		return
 	}
+
 	s.updateJobStatus(job.ID, StatusRunning)
 	s.logger.Printf("job %s started", job.ID)
 
-	stages := 3
-	stageDuration := 200 * time.Millisecond
+	const stages = 3
+	const stageDuration = 100 * time.Millisecond
+
 	for i := 0; i < stages; i++ {
 		select {
 		case <-ctx.Done():
-			s.updateJobStatus(job.ID, StatusCancelled)
-			s.logger.Printf("job %s cancelled during execution", job.ID)
+			if ctx.Err() == context.DeadlineExceeded {
+				s.updateJobStatus(job.ID, StatusFailed)
+				s.logger.Printf("job %s timed out", job.ID)
+			} else {
+				s.updateJobStatus(job.ID, StatusCancelled)
+				s.logger.Printf("job %s cancelled during execution", job.ID)
+			}
 			return
 		case <-time.After(stageDuration):
 			// simulate work
 		}
 	}
-	s.mu.Lock()
-	delete(s.jobCtx, job.ID)
-	delete(s.jobCancelCtx, job.ID)
-	s.mu.Unlock()
 
 	s.updateJobStatus(job.ID, StatusCompleted)
-	s.logger.Printf("job %s completed ", job.ID)
+	s.logger.Printf("job %s completed", job.ID)
 }
 
-func (s *JobService) Shutdown() {
+func (s *JobService) Shutdown(ctx context.Context) {
 	s.mu.Lock()
 	if !s.accepting {
 		s.mu.Unlock()
@@ -207,9 +237,20 @@ func (s *JobService) Shutdown() {
 	}
 	s.accepting = false
 	s.mu.Unlock()
-	s.logger.Printf("job Service shutting down : stopping queue")
+
+	s.logger.Printf("job service shutting down: stopping queue")
 	close(s.queue)
 
-	s.wg.Wait()
-	s.logger.Printf("job Service shutdown complete")
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		s.logger.Printf("job service shutdown complete")
+	case <-ctx.Done():
+		s.logger.Printf("job service shutdown timed out")
+	}
 }
