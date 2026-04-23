@@ -1,0 +1,8 @@
+
+# Project-Specific
+
+taskflow-infra
+taskflow-infra/
+
+# Ignore test output
+coverage.out
